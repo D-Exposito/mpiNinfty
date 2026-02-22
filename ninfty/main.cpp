@@ -7,11 +7,12 @@
 
 #include <string>
 #include <iostream>
-#include "group_data/A4.h"
+#include "group_data/Cpqr.h"
 #include "ninfty.h"
 
 
 int main() {
-    dataSheet();
+    //dataSheet(true);
+    transferFind(true, ALL);
     return 0;
 }

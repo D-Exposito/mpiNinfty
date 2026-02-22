@@ -431,7 +431,7 @@ void transferFind(const bool verbose = true, const GenerationType& gen_type = AL
 
 std::vector<std::vector<unsigned>> allTransfers(){
     if(ALL_STORE.size() == 0){
-        transferFind(false, ALL);
+        transferFind(true, ALL);
     }
     return ALL_STORE;
 }
@@ -583,7 +583,7 @@ bool isCosaturated(const std::vector<unsigned>& rhs){
     return (transferClosure(test_basis, COSATURATED) == rhs);
 }
 
-// A thread function that checks inclusions of trasnfer systems
+// A thread function that checks inclusions of transfer systems
 std::vector<std::pair<unsigned,unsigned>> batchTransferLattice(const unsigned& start_index, const unsigned& end_index){
     std::vector<std::pair<unsigned,unsigned>> resultant_lattice;
     
@@ -1027,12 +1027,12 @@ std::vector<unsigned> dualTransferSystem(const std::vector<unsigned>& rhs){
 }
 
 // The beginning of a function which will produce a numerical data sheet for a given group
-void dataSheet(){
+void dataSheet(const bool& verbose = false){
     std::string output;
     output += "G=" + subgroup_dictionary[subgroup_dictionary.size()-1] + "\n";
     
     if(ALL_STORE.size() == 0){
-        transferFind(false, ALL);
+        transferFind(verbose, ALL);
     }
     output += "#Transfer Systems=" + std::to_string(ALL_STORE.size()) + "\n";
     output += "Complexity=" + std::to_string(ALL_COMPLEXITY) + "\n";
@@ -1046,13 +1046,13 @@ void dataSheet(){
     output += "}\n";
     
     if(OPPOSITE_SATURATED_STORE.size() == 0){
-        transferFind(false, SATURATED);
+        transferFind(verbose, SATURATED);
     }
     output += "#Saturated Transfer Systems=" + std::to_string(OPPOSITE_SATURATED_STORE.size()) + "\n";
     output += "Saturated Complexity=" + std::to_string(SATURATED_COMPLEXITY) + "\n";
     
     if(COSATURATED_STORE.size() == 0){
-        transferFind(false, COSATURATED);
+        transferFind(verbose, COSATURATED);
     }
     output += "#Cosaturated Transfer Systems=" + std::to_string(COSATURATED_STORE.size()) + "\n";
     output += "Cosaturated Complexity=" + std::to_string(COSATURATED_COMPLEXITY) + "\n";
@@ -1062,12 +1062,18 @@ void dataSheet(){
     output += "#Flat transfers=" + std::to_string(flatTransfers().size()) + "\n";
     
     if(TRANSFER_LATTICE.size() == 0){
+        if (verbose) {
+            std::cout << "Begin the computation of the transfer lattice" << std::endl;
+        } 
         transferLattice();
     }
     
     output += "#Premodel structures=" + std::to_string(TRANSFER_LATTICE.size()) + "\n";
     
     if(QUILLEN_PAIRS.size() == 0){
+        if (verbose) {
+            std::cout << "Begin the computation of modelPairs" << std::endl;
+        }
         modelPairs();
     }
     
