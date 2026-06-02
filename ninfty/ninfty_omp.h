@@ -318,7 +318,7 @@ void transferFind(const bool verbose = true, const GenerationType& gen_type = AL
         }
     }
     
-    NEW_EDGES = temp_new_edges;
+    NEW_EDGES = std::move(temp_new_edges);
     
     //Initialize NUM_THREADS and step size
     NUM_THREADS = unsigned(omp_get_max_threads());
