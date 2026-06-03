@@ -3,10 +3,9 @@
 //  ninfty
 //
 //  Created by Scott Balchin on 19/02/2025.
-//
+//  Optimized parallelization by Daniel Expósito Patiño on 03/2026.
 
-#ifndef ninfty_h
-#define ninfty_h
+#pragma once
 
 #include <iostream>
 #include <string>
@@ -19,12 +18,16 @@
 #include <random>
 #include <regex>
 #include <iostream>
+#include <omp.h>
+#include <mpi.h>
+#include "mpi_helpers.hpp"
 
 enum GenerationType{ ALL, SATURATED, COSATURATED, UNDERLYING, CONJUGACY };
 
 // A function which determines if one std::vector<T> is contained in another
 template <typename T>
 bool isSubsetOrEqual(std::vector<T> const& a, std::vector<T> const& b) {
+    //#pragma omp parallel for
     for(auto const& av:a){
         if(std::find(b.begin(),b.end(),av)==b.end())
             return false;
@@ -87,10 +90,25 @@ unsigned COSATURATED_COMPLEXITY = 0;
 unsigned UNDERLYING_COMPLEXITY = 0;
 unsigned CONJUGACY_COMPLEXITY = 0;
 
-// Setting up global variables and constants
-unsigned NUM_THREADS = unsigned(lattice.size());
+// OpenMP (thread parallelization) custom reduction functions ------------------------------
+// (Used in transferFind) Reduction operation for fusioning unordered sets of transfer systems
+#pragma omp declare reduction( \
+    fusion : std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher> : \
+    omp_out.insert(omp_in.begin(), omp_in.end()) ) \
+    initializer(omp_priv = std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher>())
+
+// (Used in transferLattice) Reduction operation for combining vectors of pairs of unsigned ints into one
+#pragma omp declare reduction(merge_pair: std::vector<std::pair<unsigned,unsigned>>: \
+    omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end())) \
+    initializer(omp_priv = std::vector<std::pair<unsigned,unsigned>>())
+
+// (Used in compatiblePairs) Reduction operation for combining vectors of unsigned ints into one
+#pragma omp declare reduction(merge: std::vector<unsigned>: \
+    omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end())) \
+    initializer(omp_priv = std::vector<unsigned>())
+
+// Setting up global variables and constants ----------------------------------
 std::vector<std::vector<unsigned>> NEW_EDGES;
-std::vector<std::shared_future<std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher>>> THREAD_STORE;
 std::vector<unsigned> GOOD_EDGES;
 std::vector<std::vector<unsigned>> transitive_closure;
 std::vector<unsigned> edgesFromE;
@@ -256,55 +274,64 @@ std::vector<unsigned> transferClosure(const std::vector<unsigned>& r0, const Gen
     return result;
 }
 
-//The thread function which adds new norms to existing transfer systems
-std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher> threadProcess(const unsigned& start_index, const unsigned& end_index, const GenerationType& gen_type = ALL){
+// Helper to transferFind
+// Compares generated transfer systems on a node with those received from another node and removes local duplicates
+void deduplicateLocal(std::vector<std::vector<unsigned>>& local_new_vec, const std::vector<std::vector<unsigned>>& received_data) {
+    // Vector marking (with true) positions of duplicates
+    std::vector<bool> to_remove(local_new_vec.size(), false);
     
-    std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher> temp_new_edges;
-    
-    for(auto it = NEW_EDGES.begin(); it != NEW_EDGES.end(); ++it){
-        for(unsigned i=start_index; i<end_index; ++i){
-            auto test = (*it);
-            
-            if(std::find(test.begin(), test.end(), GOOD_EDGES[i]) == test.end()){
-                test.push_back(GOOD_EDGES[i]);
-                
-                auto closed = transferClosure(test, gen_type);
-                
-                if(!RESULT.contains(closed)){
-                    temp_new_edges.insert(closed);
-                }
+    // O(n^2) comparisons in parallel to find the duplicated elements
+    #pragma omp parallel for collapse(2) schedule(dynamic)
+    for(size_t i = 0; i < received_data.size(); ++i) {
+        for(size_t j = 0; j < local_new_vec.size(); ++j) {
+            if(received_data[i] == local_new_vec[j]) {
+                to_remove[j] = true;
             }
         }
     }
-    return temp_new_edges;
+    
+    // Erasing (with erase()) duplicates is O(n) per erasure as it shifts all subsequent elements
+    // Instead we put elements to keep at the beginning and truncate the end of the vector
+    size_t keep_pos = 0;
+    for(size_t idx = 0; idx < local_new_vec.size(); ++idx) {
+        if(!to_remove[idx]) {
+            if(idx != keep_pos) {
+                std::swap(local_new_vec[keep_pos], local_new_vec[idx]);
+            }
+            keep_pos++;
+        }
+    }
+    local_new_vec.erase(local_new_vec.begin() + keep_pos, local_new_vec.end());
 }
 
 // A function which finds all transfer systems for the given group as defined in https://arxiv.org/abs/1905.03797
 // Algorithm adapted from A B B S W Z-C
 // The verbose toggle can be used to supress generation statistics
-void transferFind(const bool verbose = true, const GenerationType& gen_type = ALL){
-    
-    findSaturationEdges();
-    findCosaturationEdges();
-    computeMeetArray();
-    
+void transferFind(const bool verbose = true, const GenerationType& gen_type = ALL) {
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
     unsigned long old_size = 0;
     unsigned long diff = 1;
     unsigned gen_step = 1;
     
-    // Initalise the algorithm with the empty transfer system
+    // Initialize algorithm (all processes do this identically)
     std::vector<unsigned> empty_transfer{};
     NEW_EDGES.push_back(empty_transfer);
     RESULT.insert(empty_transfer);
     GOOD_EDGES.clear();
     GENERATION_STATISTICS.clear();
     
-    // Manually do the first iteration to find the basis edges, we call these edges "good"
+    // First iteration (serial, all processes do this identically)
     std::vector<std::vector<unsigned>> temp_new_edges;
-    
     auto it = NEW_EDGES.begin();
-    for(unsigned i=0; i<lattice.size(); ++i){
-        if(gen_type == ALL || gen_type == UNDERLYING || gen_type == CONJUGACY){
+    
+    for(unsigned i = 0; i < lattice.size(); ++i) {
+        if((gen_type == ALL || gen_type == UNDERLYING || gen_type == CONJUGACY) ||
+          ((gen_type == SATURATED)   && std::find(edgesFromE.begin(), edgesFromE.end(), i) != edgesFromE.end()) ||
+          ((gen_type == COSATURATED) && std::find(edgesToG.begin(), edgesToG.end(), i) != edgesToG.end())) {
+            
             std::vector<unsigned> test{i};
             test.insert(std::end(test), std::begin((*it)), std::end((*it)));
             auto closed = transferClosure(test, gen_type);
@@ -312,121 +339,152 @@ void transferFind(const bool verbose = true, const GenerationType& gen_type = AL
             RESULT.insert(closed);
             auto storage_size_new = RESULT.size();
             
-            if(storage_size_new > storage_size_old){
-                temp_new_edges.push_back(closed);
-                GOOD_EDGES.push_back(i);
-            }
-        }
-        else if((gen_type == SATURATED) & std::find(edgesFromE.begin(), edgesFromE.end(), i) != edgesFromE.end()){
-            std::vector<unsigned> test{i};
-            test.insert(std::end(test), std::begin((*it)), std::end((*it)));
-            auto closed = transferClosure(test, gen_type);
-            auto storage_size_old = RESULT.size();
-            RESULT.insert(closed);
-            auto storage_size_new = RESULT.size();
-            
-            if(storage_size_new > storage_size_old){
-                temp_new_edges.push_back(closed);
-                GOOD_EDGES.push_back(i);
-            }
-        }
-        else if(((gen_type == COSATURATED) & std::find(edgesToG.begin(), edgesToG.end(), i) != edgesToG.end())){
-            std::vector<unsigned> test{i};
-            test.insert(std::end(test), std::begin((*it)), std::end((*it)));
-            auto closed = transferClosure(test, gen_type);
-            auto storage_size_old = RESULT.size();
-            RESULT.insert(closed);
-            auto storage_size_new = RESULT.size();
-            
-            if(storage_size_new > storage_size_old){
+            if(storage_size_new > storage_size_old) {
                 temp_new_edges.push_back(closed);
                 GOOD_EDGES.push_back(i);
             }
         }
     }
     
-    NEW_EDGES = temp_new_edges;
+    NEW_EDGES = std::move(temp_new_edges);
     
-    //We intialise a thread for each good edge
-    NUM_THREADS = unsigned(GOOD_EDGES.size());
-    unsigned step = ceil(double(GOOD_EDGES.size()) / double(NUM_THREADS));
-    
-    if(verbose){
+    if(verbose && rank == 0) {
         std::cout << "Algorithm Step 0: 1" << std::endl;
     }
     
     GENERATION_STATISTICS.push_back(unsigned(GOOD_EDGES.size()));
     
-    //The recursive algorithm for finding all transfer systems as closed sets
-    while(diff != 0){
+    // Create a permutation of process ranks for load balancing
+    std::vector<int> permutation(size);
+    for(int i = 0; i < size; ++i) {
+        permutation[i] = i;
+    }
+    
+    // Seed for reproducibility
+    std::mt19937 gen(42);
+    std::shuffle(permutation.begin(), permutation.end(), gen);
+    
+    // Mapping the original rank to the permuted_rank
+    std::vector<int> rank_to_permuted(size);
+    for(int i = 0; i < size; ++i) {
+        rank_to_permuted[permutation[i]] = i;
+    }
+    
+    int my_permuted_rank = rank_to_permuted[rank];
+    
+    if(verbose && rank == 0) {
+        std::cout << "Permutation: ";
+        for(int i = 0; i < size; ++i) {
+            std::cout << permutation[i] << " ";
+        }
+        std::cout << std::endl;
+    }
+
+    // Track which processes have communicated with this process
+    std::set<int> communicated_with;
+    
+    while(diff != 0) {
         
-        if(verbose){
+        if(verbose && rank == 0) {
             std::cout << "Algorithm Step " << gen_step << ": " << RESULT.size() << std::endl;
         }
         
-        THREAD_STORE.clear();
-        for(unsigned i=0; i<NUM_THREADS; ++i){
-            std::shared_future<std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher>> new_thread = std::async(std::launch::async, threadProcess, i*step, std::min((i+1)*step, unsigned(lattice.size())), gen_type);
-            THREAD_STORE.push_back(new_thread);
+        // Distribute GOOD_EDGES across MPI processes
+        unsigned edges_per_process = (GOOD_EDGES.size() + size - 1) / size;
+        unsigned start_idx = rank * edges_per_process;
+        unsigned end_idx = std::min((rank + 1) * edges_per_process, (unsigned)GOOD_EDGES.size());
+        
+        // Local computation: each process computes its subset
+        std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher> local_new_systems;
+        
+        #pragma omp parallel for reduction(fusion:local_new_systems)
+        for(unsigned i = start_idx; i < end_idx; ++i) {
+            for(auto it = NEW_EDGES.begin(); it != NEW_EDGES.end(); ++it) {
+                auto test = (*it);
+                
+                if(std::find(test.begin(), test.end(), GOOD_EDGES[i]) == test.end()) {
+                    test.push_back(GOOD_EDGES[i]);
+                    auto closed = transferClosure(test, gen_type);
+                    
+                    if(!RESULT.contains(closed)) {
+                        local_new_systems.insert(closed);
+                    }
+                }
+            }
         }
         
-        std::unordered_set<std::vector<unsigned>, unsigned_vector_hasher> new_transfer_systems;
+        // Convert to vector for exchange
+        std::vector<std::vector<unsigned>> local_new_vec(local_new_systems.begin(), local_new_systems.end());
         
-        for(unsigned i=0; i<NUM_THREADS; ++i){
-            new_transfer_systems.insert(THREAD_STORE[i].get().begin(), THREAD_STORE[i].get().end());
+        // Triangular communication: only exchange if not yet communicated
+        if(communicated_with.size() < size - 1) {
+            
+            // Determine which ranks to communicate with based on permuted order
+            for(int target_permuted = my_permuted_rank + 1; target_permuted < size; ++target_permuted) {
+                // Find the original rank corresponding to this permuted rank
+                int target_rank = permutation[target_permuted];
+                
+                if(communicated_with.find(target_rank) == communicated_with.end()) {
+                    // Send to target_rank
+                    sendVectorData(local_new_vec, target_rank);
+                    communicated_with.insert(target_rank);
+                    
+                    // Receive from target_rank
+                    auto received_data = receiveVectorData(target_rank);
+                    
+                    // Deduplicate immediately
+                    deduplicateLocal(local_new_vec, received_data);
+                }
+            }
+            
+            // Also receive from ranks that have lower permuted rank
+            for(int source_permuted = 0; source_permuted < my_permuted_rank; ++source_permuted) {
+                int source_rank = permutation[source_permuted];
+                
+                if(communicated_with.find(source_rank) == communicated_with.end()) {
+                    // Receive from source_rank
+                    auto received_data = receiveVectorData(source_rank);
+                    
+                    // Deduplicate immediately
+                    deduplicateLocal(local_new_vec, received_data);
+                    
+                    // Send to source_rank
+                    sendVectorData(local_new_vec, source_rank);
+                    communicated_with.insert(source_rank);
+                }
+            }
         }
-        
-        NEW_EDGES.clear();
-        std::copy(new_transfer_systems.begin(), new_transfer_systems.end(), std::back_inserter(NEW_EDGES));
+
         old_size = RESULT.size();
+        for(const auto& vec : local_new_vec) {
+            RESULT.insert(vec);
+        }
+
+        NEW_EDGES = local_new_vec;
         
-        for(auto it = NEW_EDGES.begin(); it != NEW_EDGES.end(); ++it){
-            RESULT.insert(*it);
+        // Compute local diff and reduce diff across all processes (global diff)
+        unsigned long local_diff = RESULT.size() - old_size;
+        unsigned long global_diff = 0;
+        MPI_Allreduce(&local_diff, &global_diff, 1, MPI_UNSIGNED_LONG, MPI_SUM, MPI_COMM_WORLD);
+        
+        diff = global_diff;
+        
+        // Only rank 0 updates global statistics
+        if(rank == 0) {
+            GENERATION_STATISTICS.push_back(unsigned(diff));
         }
         
-        diff = RESULT.size() - old_size;
-        GENERATION_STATISTICS.push_back(unsigned(diff));
-        gen_step++;
-        
-        // This will store the maximally generated transfer systems
-        if(NEW_EDGES.size() < 100 & NEW_EDGES.size() != 0){
+        // Check for maximally generated systems (local to each process)
+        if(NEW_EDGES.size() < 100 && NEW_EDGES.size() != 0) {
             MAXIMALLY_GENERATED = NEW_EDGES;
         }
         
+        gen_step++;
     }
-    // Store the generation step as the complexity, and sort the arrays for ease of browsing later
-    if(gen_type == ALL){
-        ALL_COMPLEXITY = gen_step-1;
-        ALL_STORE.clear();
-        std::copy(RESULT.begin(), RESULT.end(), std::back_inserter(ALL_STORE));
-        std::sort(ALL_STORE.begin(), ALL_STORE.end(), [](const std::vector<unsigned> & a, const std::vector<unsigned> & b){ return a.size() < b.size(); });
+    
+    if(verbose && rank == 0) {
+        std::cout << "Computation complete on " << size << " processes" << std::endl;
     }
-    else if(gen_type == SATURATED){
-        SATURATED_COMPLEXITY = gen_step-1;
-        OPPOSITE_SATURATED_STORE.clear();
-        std::copy(RESULT.begin(), RESULT.end(), std::back_inserter(OPPOSITE_SATURATED_STORE));
-        std::sort(OPPOSITE_SATURATED_STORE.begin(), OPPOSITE_SATURATED_STORE.end(), [](const std::vector<unsigned> & a, const std::vector<unsigned> & b){ return a.size() < b.size(); });
-    }
-    else if(gen_type == COSATURATED){
-        COSATURATED_COMPLEXITY = gen_step-1;
-        COSATURATED_STORE.clear();
-        std::copy(RESULT.begin(), RESULT.end(), std::back_inserter(COSATURATED_STORE));
-        std::sort(COSATURATED_STORE.begin(), COSATURATED_STORE.end(), [](const std::vector<unsigned> & a, const std::vector<unsigned> & b){ return a.size() < b.size(); });
-    }
-    else if(gen_type == UNDERLYING){
-        UNDERLYING_COMPLEXITY = gen_step-1;
-        UNDERLYING_STORE.clear();
-        std::copy(RESULT.begin(), RESULT.end(), std::back_inserter(UNDERLYING_STORE));
-        std::sort(UNDERLYING_STORE.begin(), UNDERLYING_STORE.end(), [](const std::vector<unsigned> & a, const std::vector<unsigned> & b){ return a.size() < b.size(); });
-    }
-    else if(gen_type == CONJUGACY){
-        CONJUGACY_COMPLEXITY = gen_step-1;
-        CONJUGACY_STORE.clear();
-        std::copy(RESULT.begin(), RESULT.end(), std::back_inserter(CONJUGACY_STORE));
-        std::sort(CONJUGACY_STORE.begin(), CONJUGACY_STORE.end(), [](const std::vector<unsigned> & a, const std::vector<unsigned> & b){ return a.size() < b.size(); });
-    }
-    RESULT.clear();
-    NEW_EDGES.clear();
 }
 
 std::vector<std::vector<unsigned>> allTransfers(){
@@ -583,37 +641,24 @@ bool isCosaturated(const std::vector<unsigned>& rhs){
     return (transferClosure(test_basis, COSATURATED) == rhs);
 }
 
-// A thread function that checks inclusions of transfer systems
-std::vector<std::pair<unsigned,unsigned>> batchTransferLattice(const unsigned& start_index, const unsigned& end_index){
-    std::vector<std::pair<unsigned,unsigned>> resultant_lattice;
-    
-    for(unsigned i=start_index; i<end_index; ++i){
-        for(unsigned j=i; j<ALL_STORE.size(); ++j){
-            if(isSubsetOrEqual(ALL_STORE[i], ALL_STORE[j])){
-                resultant_lattice.push_back({i,j});
-            }
-        }
-    }
-    return resultant_lattice;
-}
-
 // A function which returns pairs (i,j) such that ALL_TRANSFERS[i] <= ALL_TRANSFERS[j]. Required for model structures and compatible pairs
 std::vector<std::pair<unsigned,unsigned>> transferLattice(){
     if(ALL_STORE.size() == 0){
         transferFind(false, ALL);
     }
     
-    std::vector<std::shared_future<std::vector<std::pair<unsigned,unsigned>>>> LATTICE_THREAD_STORE;
-    unsigned step = ceil(double(ALL_STORE.size()) / double(NUM_THREADS));
-    for(unsigned i=0; i<NUM_THREADS; ++i){
-        std::shared_future<std::vector<std::pair<unsigned,unsigned>>> new_thread = std::async(std::launch::async, batchTransferLattice, i*step, std::min((i+1)*step, unsigned(ALL_STORE.size())));
-        LATTICE_THREAD_STORE.push_back(new_thread);
-    }
     std::vector<std::pair<unsigned,unsigned>> result;
     
-    for(unsigned i = 0; i < NUM_THREADS; ++i){
-        result.insert(result.end(), LATTICE_THREAD_STORE[i].get().begin(),LATTICE_THREAD_STORE[i].get().end());
+    // Main workload: check inclusions of transfer systems
+    #pragma omp parallel for collapse(2) reduction(merge_pair:result)
+    for(unsigned i=0; i<ALL_STORE.size(); ++i){
+        for(unsigned j=i; j<ALL_STORE.size(); ++j){
+            if(isSubsetOrEqual(ALL_STORE[i], ALL_STORE[j])){
+                result.push_back({i,j});
+            }
+        }
     }
+    
     TRANSFER_LATTICE = result;
     return result;
 }
@@ -653,18 +698,6 @@ bool isCompatible(const std::vector<unsigned>& transfer_m, const std::vector<uns
     return true;
 }
 
-// A thread function that checks compatibility
-std::vector<unsigned> batchCompatible(const unsigned& start_index, const unsigned& end_index){
-    std::vector<unsigned> result;
-    
-    for(unsigned i=start_index; i<end_index; ++i){
-        if(isCompatible(ALL_STORE[TRANSFER_LATTICE[i].first],ALL_STORE[TRANSFER_LATTICE[i].second])){
-            result.push_back(i);
-        }
-    }
-    return result;
-}
-
 // A function which computes all of the compatible pairs (using parallel)
 // The return is the index of the pair in TRANSFER_LATTICE
 std::vector<unsigned> compatiblePairs(){
@@ -675,16 +708,15 @@ std::vector<unsigned> compatiblePairs(){
     if(TRANSFER_LATTICE.size() == 0){
         transferLattice();
     }
-    std::vector<std::shared_future<std::vector<unsigned>>> COMPATIBLE_THREAD_STORE;
-    unsigned step = ceil(double(TRANSFER_LATTICE.size()) / double(NUM_THREADS));
-    for(unsigned i=0; i<NUM_THREADS; ++i){
-        std::shared_future<std::vector<unsigned>> new_thread = std::async(std::launch::async, batchCompatible, i*step, std::min((i+1)*step, unsigned(TRANSFER_LATTICE.size())));
-        COMPATIBLE_THREAD_STORE.push_back(new_thread);
-    }
+    
     std::vector<unsigned> result;
     
-    for(unsigned i = 0; i < NUM_THREADS; ++i){
-        result.insert(result.end(), COMPATIBLE_THREAD_STORE[i].get().begin(),COMPATIBLE_THREAD_STORE[i].get().end());
+    // Main workload: check compatibility for pairs on edges
+    #pragma omp parallel for reduction(merge:result)
+    for(unsigned i=0; i<TRANSFER_LATTICE.size(); ++i){
+        if(isCompatible(ALL_STORE[TRANSFER_LATTICE[i].first], ALL_STORE[TRANSFER_LATTICE[i].second])){
+            result.push_back(i);
+        }
     }
     
     COMPATIBLE_PAIRS = result;
@@ -853,14 +885,22 @@ unsigned modelCheck(const std::vector<unsigned>& AF, const std::vector<unsigned>
     return 2;
 }
 
-// A thread function that checks model structure properties
-// The first vector will contain the indicies in TRANSFER_LATTICE of the CClosed model structures and the second will return the Model structures
-std::pair<std::vector<unsigned>,std::vector<unsigned>> batchModel(const unsigned& start_index, const unsigned& end_index){
-    std::pair<std::vector<unsigned>,std::vector<unsigned>> result;
+void modelPairs(){
+    if(QUILLEN_PAIRS.size() != 0){
+        return;
+    }
+    
+    if(TRANSFER_LATTICE.size() == 0){
+        transferLattice();
+    }
+    
     std::vector<unsigned> c_closed;
     std::vector<unsigned> quillen;
     
-    for(unsigned i=start_index; i<end_index; ++i){
+    // Main workload: check model structure properties
+    // The first vector will contain the indices in TRANSFER_LATTICE of the CClosed model structures and the second will return the Model structures
+    #pragma omp parallel for reduction(merge:c_closed) reduction(merge:quillen)
+    for(unsigned i=0; i<TRANSFER_LATTICE.size(); ++i){
         unsigned model_check = modelCheck(ALL_STORE[TRANSFER_LATTICE[i].first], ALL_STORE[TRANSFER_LATTICE[i].second]);
         
         if(model_check == 2){
@@ -871,37 +911,9 @@ std::pair<std::vector<unsigned>,std::vector<unsigned>> batchModel(const unsigned
             c_closed.push_back(i);
         }
     }
-    result.first = c_closed;
-    result.second = quillen;
-    return result;
-}
-
-void modelPairs(){
-    if(QUILLEN_PAIRS.size() != 0){
-        return;
-    }
     
-    if(TRANSFER_LATTICE.size() == 0){
-        transferLattice();
-    }
-    std::vector<std::shared_future<std::pair<std::vector<unsigned>,std::vector<unsigned>>>> MODEL_THREAD_STORE;
-    unsigned step = ceil(double(TRANSFER_LATTICE.size()) / double(NUM_THREADS));
-    for(unsigned i=0; i<NUM_THREADS; ++i){
-        std::shared_future<std::pair<std::vector<unsigned>,std::vector<unsigned>>> new_thread = std::async(std::launch::async, batchModel, i*step, std::min((i+1)*step, unsigned(TRANSFER_LATTICE.size())));
-        MODEL_THREAD_STORE.push_back(new_thread);
-    }
-    
-    
-    std::vector<unsigned> result1;
-    std::vector<unsigned> result2;
-    
-    for(unsigned i = 0; i < NUM_THREADS; ++i){
-        result1.insert(result1.end(), MODEL_THREAD_STORE[i].get().first.begin(),MODEL_THREAD_STORE[i].get().first.end());
-        result2.insert(result2.end(), MODEL_THREAD_STORE[i].get().second.begin(),MODEL_THREAD_STORE[i].get().second.end());
-    }
-    
-    CCLOSED_PAIRS = result1;
-    QUILLEN_PAIRS = result2;
+    CCLOSED_PAIRS = c_closed;
+    QUILLEN_PAIRS = quillen;
 }
 
 // A function which computes all of the (unique!) different weak equivalence structures
@@ -1699,4 +1711,3 @@ void printNumberOfConjugacyTransfers(){
     }
     std::cout << CONJUGACY_STORE.size() << std::endl;
 }
-#endif /* ninfty_h */
